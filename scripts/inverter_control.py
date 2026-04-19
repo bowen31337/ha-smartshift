@@ -45,6 +45,8 @@ INVERTER_URL = os.environ.get("INVERTER_URL", "https://192.168.1.100")
 INVERTER_SN = os.environ.get("INVERTER_SN", "")
 AMBER_API_KEY = os.environ.get("AMBER_API_KEY", "")
 AMBER_SITE_ID = os.environ.get("AMBER_SITE_ID", "")
+HA_URL = os.environ.get("HA_URL", "http://localhost:8123")
+HA_TOKEN_FILE = os.environ.get("HA_TOKEN_FILE", "/ha-smartshift/.ha_token")
 
 # Decision thresholds (cents/kWh)
 CHARGE_THRESHOLD = float(os.environ.get("CHARGE_THRESHOLD", "12"))   # Force-charge from grid if below this
@@ -753,24 +755,65 @@ def get_forecast_earn(lookahead_intervals: int = 6) -> list[float]:
 
 ADVICE_FILE = os.environ.get("ADVICE_FILE", "/ha-smartshift/.ai_advice.json")
 ADVICE_MAX_AGE_S = 1800  # 30 min — stale advice is ignored
+HA_EXPORT_OVERRIDE_ENTITY = "input_number.smartshift_export_price_override"
+
+
+def _ha_get_entity(entity_id: str) -> dict | None:
+    """Read an entity state from HA API. Returns the full state dict or None."""
+    try:
+        token_path = Path(HA_TOKEN_FILE)
+        if not token_path.exists():
+            return None
+        token = token_path.read_text().strip()
+        url = f"{HA_URL}/api/states/{entity_id}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        log.debug(f"HA entity {entity_id} unavailable: {e}")
+        return None
 
 
 def _load_advice() -> dict:
-    """Load AI advisor recommendations. Returns {} if missing/stale/invalid."""
+    """Load AI advisor recommendations. Returns {} if missing/stale/invalid.
+    Also reads HA export override entity and applies it on top of advice threshold."""
     try:
         if not os.path.exists(ADVICE_FILE):
-            return {}
-        age = time.time() - os.path.getmtime(ADVICE_FILE)
-        if age > ADVICE_MAX_AGE_S:
-            log.info(f"AI advice stale ({age:.0f}s old > {ADVICE_MAX_AGE_S}s) — using defaults")
-            return {}
-        with open(ADVICE_FILE) as f:
-            advice = json.load(f)
-        # Clamp safety bounds (belt-and-suspenders, write_advice.py also clamps)
-        if "export_threshold" in advice:
-            advice["export_threshold"] = max(3.0, min(30.0, float(advice["export_threshold"])))
-        if "discharge_floor" in advice:
-            advice["discharge_floor"] = max(SOC_MIN, min(60.0, float(advice["discharge_floor"])))
+            advice = {}
+        else:
+            age = time.time() - os.path.getmtime(ADVICE_FILE)
+            if age > ADVICE_MAX_AGE_S:
+                log.info(f"AI advice stale ({age:.0f}s old > {ADVICE_MAX_AGE_S}s) — using defaults")
+                advice = {}
+            else:
+                with open(ADVICE_FILE) as f:
+                    advice = json.load(f)
+                # Clamp safety bounds (belt-and-suspenders, write_advice.py also clamps)
+                if "export_threshold" in advice:
+                    advice["export_threshold"] = max(3.0, min(30.0, float(advice["export_threshold"])))
+                if "discharge_floor" in advice:
+                    advice["discharge_floor"] = max(SOC_MIN, min(60.0, float(advice["discharge_floor"])))
+
+        # CRITICAL FIX: Read HA override entity and apply it on top of advice.
+        # When Bowen sets the override in HA dashboard, it takes effect immediately
+        # even if the advisor hasn't re-run yet.
+        ha_entity = _ha_get_entity(HA_EXPORT_OVERRIDE_ENTITY)
+        if ha_entity:
+            try:
+                ha_override = float(ha_entity.get("state", 0))
+            except (TypeError, ValueError):
+                ha_override = 0.0
+            if ha_override > 0:
+                old_threshold = advice.get("export_threshold", "(not set)")
+                advice["export_threshold"] = max(3.0, min(30.0, ha_override))
+                log.info(
+                    f"HA export override: {ha_override:.1f}c/kWh "
+                    f"(advisor had {old_threshold}c)"
+                )
+
         return advice
     except Exception as e:
         log.warning(f"Could not load AI advice: {e}")
