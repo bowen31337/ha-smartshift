@@ -58,6 +58,26 @@ SOLAR_PRESERVE_HIGH = float(os.environ.get("SOLAR_PRESERVE_HIGH", "20")) # Solar
 SOC_MIN = float(os.environ.get("SOC_MIN", "5"))    # Never discharge below (overridden by BMS detection)
 SOC_MAX = float(os.environ.get("SOC_MAX", "95"))   # Never charge above
 
+# ─── Clock-driven export window ───────────────────────────────────────────────
+# Retail plans with a fixed peak feed-in tariff (e.g. Origin Battery Starter:
+# 29c/kWh 17:00-21:00, uncapped) pay by the clock, not by the wholesale price.
+# Under those plans the battery should run flat out for the whole window and
+# stop at a floor that still covers the overnight house load — chasing a price
+# threshold just leaves the pack half full when the window closes.
+#
+#   EXPORT_WINDOW      "HH:MM-HH:MM" local time. Empty string = feature off,
+#                      dispatch falls back to the price-threshold logic.
+#   WINDOW_FLOOR_SOC   stop discharging at this SoC to reserve overnight load.
+#   WINDOW_MIN_EARN    never export below this c/kWh (guards against paying to
+#                      export if still on a wholesale plan). Ignored when
+#                      FIXED_FIT_CKWH is set, since that rate is contractual.
+#   FIXED_FIT_CKWH     the fixed c/kWh the retailer pays inside the window.
+#                      Set this once switched to a fixed peak-FiT plan.
+EXPORT_WINDOW = os.environ.get("EXPORT_WINDOW", "").strip()
+WINDOW_FLOOR_SOC = float(os.environ.get("WINDOW_FLOOR_SOC", "30"))
+WINDOW_MIN_EARN = float(os.environ.get("WINDOW_MIN_EARN", "0"))
+FIXED_FIT_CKWH = os.environ.get("FIXED_FIT_CKWH", "").strip()
+
 # State file path (must be defined BEFORE referencing)
 STATE_FILE = os.environ.get("STATE_FILE", "/ha-smartshift/.current_state.json")
 
@@ -820,6 +840,42 @@ def _load_advice() -> dict:
         return {}
 
 
+def parse_export_window(spec: str) -> tuple[int, int] | None:
+    """Parse "HH:MM-HH:MM" into (start_minutes, end_minutes) since midnight.
+
+    Returns None if the spec is empty or malformed. A window that wraps past
+    midnight (e.g. "22:00-02:00") is supported by the caller's comparison.
+    """
+    if not spec:
+        return None
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$", spec)
+    if not m:
+        log.warning(f"EXPORT_WINDOW={spec!r} is malformed — expected HH:MM-HH:MM. Ignoring.")
+        return None
+    sh, sm, eh, em = (int(g) for g in m.groups())
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 24 and 0 <= em <= 59):
+        log.warning(f"EXPORT_WINDOW={spec!r} has out-of-range values. Ignoring.")
+        return None
+    return sh * 60 + sm, eh * 60 + em
+
+
+def in_export_window(now: datetime = None) -> bool:
+    """True if local wall-clock time falls inside EXPORT_WINDOW.
+
+    The container runs on Australia/Sydney (host /etc/localtime is mounted),
+    so datetime.now() is already local. End is exclusive.
+    """
+    parsed = parse_export_window(EXPORT_WINDOW)
+    if not parsed:
+        return False
+    start, end = parsed
+    now = now or datetime.now()
+    mins = now.hour * 60 + now.minute
+    if start <= end:
+        return start <= mins < end
+    return mins >= start or mins < end      # window wraps past midnight
+
+
 def decide_action(spot_price: float, soc: int, feed_in_price: float = 0.0) -> str:
     """
     Decide battery action to maximise profit on 46kWh battery.
@@ -858,6 +914,49 @@ def decide_action(spot_price: float, soc: int, feed_in_price: float = 0.0) -> st
             f"AI advisor: strategy={strategy}, threshold={export_threshold}c, "
             f"floor={discharge_floor_override}%, confidence={advice.get('confidence', '?')}"
         )
+
+    # --- Clock-driven export window (fixed peak feed-in tariff) ---
+    # Outranks the negative-price charge rule: 4 hours at a contracted peak rate
+    # is worth far more than the few cents a negative wholesale price pays for
+    # soaking energy, and the window is the only time export earns anything on
+    # a peak-FiT plan.
+    if EXPORT_WINDOW:
+        window_floor = max(WINDOW_FLOOR_SOC, SOC_MIN)
+        if in_export_window():
+            if FIXED_FIT_CKWH:
+                window_earn = float(FIXED_FIT_CKWH)
+                earn_note = f"contracted {window_earn:.2f}c"
+            else:
+                window_earn = -feed_in_price
+                earn_note = f"wholesale {window_earn:.2f}c"
+            if soc <= window_floor:
+                log.info(
+                    f"Export window {EXPORT_WINDOW}: SoC={soc}% <= floor {window_floor}% "
+                    f"-> self_consumption (reserving overnight load)"
+                )
+                return "self_consumption"
+            # Only the wholesale case needs a loss guard; a contracted rate is fixed.
+            if not FIXED_FIT_CKWH and window_earn < WINDOW_MIN_EARN:
+                log.info(
+                    f"Export window {EXPORT_WINDOW}: earn {window_earn:.2f}c < "
+                    f"{WINDOW_MIN_EARN}c floor -> self_consumption (would pay to export)"
+                )
+                return "self_consumption"
+            log.info(
+                f"Export window {EXPORT_WINDOW} ACTIVE ({earn_note}), SoC={soc}% > "
+                f"floor {window_floor}% -> discharge at max power"
+            )
+            return "discharge"
+        # Outside the window, exported energy earns the off-peak rate (3c on
+        # Origin Battery Starter) while imported energy costs ~28c. Holding the
+        # charge for the house always beats dumping it to the grid, so never
+        # force-discharge here — but still allow the free-energy charge below.
+        log.info(
+            f"Outside export window {EXPORT_WINDOW} -> banking charge "
+            f"(export worth off-peak rate only)"
+        )
+        if not (spot_price <= float(os.environ.get("NEG_PRICE_THRESHOLD", "0")) and soc < SOC_MAX):
+            return "self_consumption"
 
     # --- Edge case: negative spot price (grid pays you to consume) ---
     # When spot price is negative or near-zero, grid is literally paying us to take power.
@@ -965,6 +1064,14 @@ def save_state(action: str, spot_price: float, soc: int, feed_in_price: float = 
         },
         "solar_forecast": get_solar_forecast(),
     }
+    # Clock-driven export window status (for the HA dashboard card)
+    if EXPORT_WINDOW:
+        state["export_window"] = {
+            "spec": EXPORT_WINDOW,
+            "active": in_export_window(),
+            "floor_soc": WINDOW_FLOOR_SOC,
+            "fixed_fit_ckwh": float(FIXED_FIT_CKWH) if FIXED_FIT_CKWH else None,
+        }
     # Include AI advisor data if available
     if advisor_data:
         state["advisor"] = {
