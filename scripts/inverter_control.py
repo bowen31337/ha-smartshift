@@ -41,7 +41,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # ─── Config ───────────────────────────────────────────────────────────────────
-INVERTER_URL = os.environ.get("INVERTER_URL", "https://192.168.1.100")
+INVERTER_URL = os.environ.get("INVERTER_URL", "https://10.0.0.10")
 INVERTER_SN = os.environ.get("INVERTER_SN", "")
 AMBER_API_KEY = os.environ.get("AMBER_API_KEY", "")
 AMBER_SITE_ID = os.environ.get("AMBER_SITE_ID", "")
@@ -1112,7 +1112,7 @@ def run(args) -> int:
     battery = get_battery_state()
     if not battery or battery.get("soc") is None:
         log.error("⚠️ Inverter unreachable — cannot read battery state. No action taken.")
-        log.error("Inverter may be offline, rebooting, or network issue to 10.0.0.2")
+        log.error("Inverter may be offline, rebooting, or network issue to 10.0.0.10")
         return 1
     soc = battery["soc"]
     power = battery["power"]

@@ -22,7 +22,7 @@ AEMO / Amber Spot Price (5-min intervals)
 
 ## Hardware
 
-- **Inverter:** AISWEI ASW12kH-T3 12kW hybrid (local API at `https://192.168.x.x`)
+- **Inverter:** AISWEI ASW12kH-T3 12kW hybrid (local API at `https://10.0.0.10`)
 - **Battery:** 46kWh total capacity
 - **Home Assistant:** running locally on same network
 
@@ -91,7 +91,7 @@ See `.env.example` for full list. Key settings:
 
 | Variable | Default | Description |
 |---|---|---|
-| `INVERTER_URL` | `https://10.0.0.6` | Inverter local IP |
+| `INVERTER_URL` | `https://10.0.0.10` | Inverter local IP |
 | `INVERTER_SN` | — | Inverter serial number |
 | `CHARGE_THRESHOLD` | `5` | Charge when spot < this (c/kWh) |
 | `DISCHARGE_THRESHOLD` | `25` | Discharge when spot > this (c/kWh) |

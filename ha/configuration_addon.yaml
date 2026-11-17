@@ -2,7 +2,7 @@
 # Add these to your HA configuration.yaml under the existing `rest:` section
 
   # Battery specifications (from getdev.cgi — static, poll hourly)
-  - resource: "https://10.0.0.2/getdev.cgi?device=4&sn=OE012K01Z2610013"
+  - resource: "https://10.0.0.10/getdev.cgi?device=4&sn=OE012K01Z2610013"
     verify_ssl: false
     scan_interval: 3600
     sensor:
@@ -29,7 +29,7 @@
         icon: mdi:chip
 
   # Live battery data (from getdevdata.cgi — poll every 30s)
-  - resource: "https://10.0.0.2/getdevdata.cgi?device=4&sn=OE012K01Z2610013"
+  - resource: "https://10.0.0.10/getdevdata.cgi?device=4&sn=OE012K01Z2610013"
     verify_ssl: false
     scan_interval: 30
     sensor:
@@ -47,7 +47,7 @@
         state_class: measurement
 
   # Grid power (from smart meter)
-  - resource: "https://10.0.0.2/getdevdata.cgi?device=3"
+  - resource: "https://10.0.0.10/getdevdata.cgi?device=3"
     verify_ssl: false
     scan_interval: 30
     sensor:
@@ -71,7 +71,7 @@
         state_class: measurement
 
   # Inverter data
-  - resource: "https://10.0.0.2/getdevdata.cgi?device=2&sn=OE012K01Z2610013"
+  - resource: "https://10.0.0.10/getdevdata.cgi?device=2&sn=OE012K01Z2610013"
     verify_ssl: false
     scan_interval: 30
     sensor:
