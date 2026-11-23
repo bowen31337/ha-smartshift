@@ -13,3 +13,5 @@ smartshift.log
 .ha_token
 .ha_refresh_token
 .ai_advice.json
+.load_profile.json
+.radiation_cache.json

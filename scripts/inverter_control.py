@@ -21,8 +21,15 @@ import urllib.request
 import urllib.error
 import ssl
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+_WFL_IMPORT_ERROR = "not loaded"
+try:
+    import window_floor as wfl
+except Exception as _wfl_err:  # keep the controller (and the watchdog failsafe) running
+    wfl = None
+    _WFL_IMPORT_ERROR = repr(_wfl_err)
 
 # Load .env file if present (host dev environment — Docker uses run_smartshift.sh env vars)
 _env_file = Path(__file__).parent.parent / ".env"
@@ -77,6 +84,43 @@ EXPORT_WINDOW = os.environ.get("EXPORT_WINDOW", "").strip()
 WINDOW_FLOOR_SOC = float(os.environ.get("WINDOW_FLOOR_SOC", "30"))
 WINDOW_MIN_EARN = float(os.environ.get("WINDOW_MIN_EARN", "0"))
 FIXED_FIT_CKWH = os.environ.get("FIXED_FIT_CKWH", "").strip()
+
+# ─── Dynamic window floor (see scripts/window_floor.py) ───────────────────────
+# Instead of a fixed WINDOW_FLOOR_SOC, keep the reserve the house needs until
+# solar is forecast to refill the battery (72 h look-ahead). WINDOW_FLOOR_SOC
+# becomes the lowest the floor may go.
+#   WINDOW_DYNAMIC_FLOOR     0/false/off/no = static WINDOW_FLOOR_SOC (kill switch)
+#   WINDOW_FLOOR_MAX         if the needed reserve reaches this, export nothing
+#   WINDOW_FLOOR_FALLBACK    floor when no forecast is available (fresh or cached)
+#   PV_KWH_PER_RAD           PV kWh per kWh/m2 of forecast radiation (calibrated)
+#   WINDOW_PV_DERATE         forecast pessimism (0.5 = assume half the forecast)
+#   WINDOW_LOAD_MARGIN       multiplier on the measured overnight load
+#   WINDOW_FALLBACK_LOAD_KW  flat load when HA history is unavailable
+#   INVERTER_MIN_SOC         the inverter's own discharge stop (SoC min)
+#   LOAD_PROFILE_FILE        daily cache of the overnight load profile
+#   RADIATION_CACHE_FILE     last good solar forecast (reused for 24 h if a fetch fails)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Boolean env var: 0/false/off/no (any case) are False; unset or empty -> default."""
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value not in ("0", "false", "off", "no")
+
+
+WINDOW_DYNAMIC_FLOOR = _env_flag("WINDOW_DYNAMIC_FLOOR", True)
+WINDOW_FLOOR_MAX = float(os.environ.get("WINDOW_FLOOR_MAX", "80"))
+WINDOW_FLOOR_FALLBACK = float(os.environ.get("WINDOW_FLOOR_FALLBACK", "40"))
+PV_KWH_PER_RAD = float(os.environ.get("PV_KWH_PER_RAD", "17.5"))
+WINDOW_PV_DERATE = float(os.environ.get("WINDOW_PV_DERATE", "0.5"))
+WINDOW_LOAD_MARGIN = float(os.environ.get("WINDOW_LOAD_MARGIN", "1.15"))
+WINDOW_FALLBACK_LOAD_KW = float(os.environ.get("WINDOW_FALLBACK_LOAD_KW", "0.9"))
+INVERTER_MIN_SOC = float(os.environ.get("INVERTER_MIN_SOC", "10"))
+LOAD_PROFILE_FILE = os.environ.get("LOAD_PROFILE_FILE", "/ha-smartshift/.load_profile.json")
+LOAD_PROFILE_MAX_AGE_S = 86400
+RADIATION_CACHE_FILE = os.environ.get("RADIATION_CACHE_FILE", "/ha-smartshift/.radiation_cache.json")
+RADIATION_CACHE_MAX_AGE_S = 86400
 
 # State file path (must be defined BEFORE referencing)
 STATE_FILE = os.environ.get("STATE_FILE", "/ha-smartshift/.current_state.json")
@@ -876,6 +920,95 @@ def in_export_window(now: datetime = None) -> bool:
     return mins >= start or mins < end      # window wraps past midnight
 
 
+_window_floor_cache: dict | None = None
+
+
+def _reset_window_floor_cache() -> None:
+    global _window_floor_cache
+    _window_floor_cache = None
+
+
+def _fetch_load_profile() -> dict | None:
+    """Build the overnight load profile from HA history; None without a token."""
+    token_path = Path(HA_TOKEN_FILE)
+    if not token_path.exists():
+        return None
+    token = token_path.read_text().strip()
+    return wfl.build_load_profile(wfl.fetch_load_history(HA_URL, token))
+
+
+def _window_bounds(now: datetime) -> tuple | None:
+    """(start, end) datetimes of the export window in progress, or the next one."""
+    parsed = parse_export_window(EXPORT_WINDOW)
+    if not parsed:
+        return None
+    s, e = parsed
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    one_day = timedelta(days=1)
+    if s <= e:
+        start, end = day + timedelta(minutes=s), day + timedelta(minutes=e)
+        if now >= end:
+            start, end = start + one_day, end + one_day
+    elif now < day + timedelta(minutes=e):          # wraps midnight, in its second half
+        start, end = day - one_day + timedelta(minutes=s), day + timedelta(minutes=e)
+    else:
+        start, end = day + timedelta(minutes=s), day + one_day + timedelta(minutes=e)
+    return start, end
+
+
+def get_window_floor(now: datetime = None) -> dict:
+    """Export-window floor for this run: {"floor_soc", "source", "reason"}.
+
+    Inside the window the simulation starts now; outside it, at the next
+    window's start (so HA shows the floor the coming window will use). Solar
+    gets no credit until the window ends, because the battery is being
+    exported until then.
+
+    source is "forecast", "forecast-cached" (last good forecast reused after a
+    failed fetch), "fallback" (no forecast at all) or "static"
+    (WINDOW_DYNAMIC_FLOOR off). Computed once per process (one run).
+    """
+    global _window_floor_cache
+    if _window_floor_cache is not None:
+        return _window_floor_cache
+    fallback = max(WINDOW_FLOOR_FALLBACK, WINDOW_FLOOR_SOC)
+    if not WINDOW_DYNAMIC_FLOOR:
+        result = {"floor_soc": WINDOW_FLOOR_SOC, "source": "static",
+                  "reason": "dynamic floor disabled (WINDOW_DYNAMIC_FLOOR off)"}
+    elif wfl is None:
+        result = {"floor_soc": fallback, "source": "fallback",
+                  "reason": f"window_floor module unavailable: {_WFL_IMPORT_ERROR}"}
+    else:
+        try:
+            now = now or datetime.now()
+            bounds = _window_bounds(now)
+            sim_start, pv_from = (max(now, bounds[0]), bounds[1]) if bounds else (now, None)
+            radiation, from_cache = wfl.radiation_cached(
+                RADIATION_CACHE_FILE, RADIATION_CACHE_MAX_AGE_S,
+                lambda: wfl.fetch_radiation(LATITUDE, LONGITUDE))
+            profile = wfl.load_profile_cached(LOAD_PROFILE_FILE, LOAD_PROFILE_MAX_AGE_S,
+                                              _fetch_load_profile)
+            note = " (cached forecast)" if from_cache else ""
+            if not profile:
+                profile = {h: WINDOW_FALLBACK_LOAD_KW for h in range(24)}
+                note += " (flat load fallback)"
+            cfg = wfl.FloorConfig(
+                capacity_kwh=BATTERY_CAPACITY_KWH, inverter_min_soc=INVERTER_MIN_SOC,
+                floor_min=WINDOW_FLOOR_SOC, floor_max=WINDOW_FLOOR_MAX,
+                pv_kwh_per_rad=PV_KWH_PER_RAD, pv_derate=WINDOW_PV_DERATE,
+                load_margin=WINDOW_LOAD_MARGIN)
+            fr = wfl.compute_window_floor(sim_start, radiation, profile, cfg, pv_from=pv_from)
+            result = {"floor_soc": fr.floor_soc,
+                      "source": fr.source + ("-cached" if from_cache else ""),
+                      "reason": fr.reason + note}
+        except Exception as e:
+            result = {"floor_soc": fallback, "source": "fallback",
+                      "reason": f"forecast unavailable: {e}"}
+    log.info(f"Window floor {result['floor_soc']:.1f}% ({result['source']}): {result['reason']}")
+    _window_floor_cache = result
+    return result
+
+
 def decide_action(spot_price: float, soc: int, feed_in_price: float = 0.0) -> str:
     """
     Decide battery action to maximise profit on 46kWh battery.
@@ -921,8 +1054,8 @@ def decide_action(spot_price: float, soc: int, feed_in_price: float = 0.0) -> st
     # soaking energy, and the window is the only time export earns anything on
     # a peak-FiT plan.
     if EXPORT_WINDOW:
-        window_floor = max(WINDOW_FLOOR_SOC, SOC_MIN)
         if in_export_window():
+            window_floor = max(get_window_floor()["floor_soc"], SOC_MIN)
             if FIXED_FIT_CKWH:
                 window_earn = float(FIXED_FIT_CKWH)
                 earn_note = f"contracted {window_earn:.2f}c"
@@ -1066,10 +1199,13 @@ def save_state(action: str, spot_price: float, soc: int, feed_in_price: float = 
     }
     # Clock-driven export window status (for the HA dashboard card)
     if EXPORT_WINDOW:
+        floor = get_window_floor()
         state["export_window"] = {
             "spec": EXPORT_WINDOW,
             "active": in_export_window(),
-            "floor_soc": WINDOW_FLOOR_SOC,
+            "floor_soc": floor["floor_soc"],
+            "floor_source": floor["source"],
+            "floor_reason": floor["reason"],
             "fixed_fit_ckwh": float(FIXED_FIT_CKWH) if FIXED_FIT_CKWH else None,
         }
     # Include AI advisor data if available

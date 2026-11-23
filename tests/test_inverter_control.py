@@ -16,6 +16,19 @@ import urllib.error
 # Ensure the scripts directory is importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
+# inverter_control loads ../.env at import (setdefault). In the live checkout that
+# turns the export window on, which makes tests reach open-meteo/HA and write cache
+# files into the live dir. Pin the window off and point caches at temp BEFORE import.
+import tempfile as _tempfile
+_TEST_TMP = _tempfile.mkdtemp(prefix="smartshift-tests-")
+os.environ["EXPORT_WINDOW"] = ""
+os.environ["LOAD_PROFILE_FILE"] = os.path.join(_TEST_TMP, "load_profile.json")
+os.environ["RADIATION_CACHE_FILE"] = os.path.join(_TEST_TMP, "radiation.json")
+# The live advice file (/ha-smartshift/.ai_advice.json, e.g. a 7.5 kW POU cap and
+# strategy=discharge) must not leak into tests: point both advice paths at temp.
+os.environ["SMARTSHIFT_DIR"] = _TEST_TMP
+os.environ["ADVICE_FILE"] = os.path.join(_TEST_TMP, ".ai_advice.json")
+
 import inverter_control as ic
 
 
@@ -1145,22 +1158,44 @@ class TestMainGuard(unittest.TestCase):
     """Cover the `if __name__ == '__main__': main()` guard."""
 
     def test_main_guard_executes(self):
-        """Run the script as __main__ to hit the module guard line."""
+        """Run the script as __main__ to hit the module guard line.
+
+        runpy executes a FRESH copy of the module, so patch.object(ic, ...) does not
+        reach it — an earlier version of this test drove the real inverter. Isolate
+        at the process level instead: --dry-run, every endpoint on a closed local
+        port, all network calls blocked, all files in a temp dir.
+        """
         import runpy
 
-        battery = {"soc": 60, "power": 0, "raw": {}}
-        with patch.object(ic, "get_battery_state", return_value=battery), \
-             patch.object(ic, "get_prices", return_value=(15.0, -8.0)), \
-             patch.object(ic, "decide_action", return_value="self_consumption"), \
-             patch.object(ic, "save_state"), \
-             patch.object(ic, "set_work_mode", return_value=True), \
+        tmp = _tempfile.mkdtemp(prefix="smartshift-guard-")
+        env = {
+            "INVERTER_URL": "https://127.0.0.1:9",
+            "HA_URL": "http://127.0.0.1:9",
+            "AMBER_API_KEY": "",
+            "EXPORT_WINDOW": "",
+            "STATE_FILE": os.path.join(tmp, ".current_state.json"),
+            "BMS_FLOOR_FILE": os.path.join(tmp, ".bms_floor.json"),
+            "ADVICE_FILE": os.path.join(tmp, ".ai_advice.json"),
+            "HA_TOKEN_FILE": os.path.join(tmp, ".ha_token"),
+            "LOAD_PROFILE_FILE": os.path.join(tmp, "load_profile.json"),
+            "RADIATION_CACHE_FILE": os.path.join(tmp, "radiation.json"),
+        }
+        blocked = MagicMock(side_effect=OSError("network disabled in tests"))
+        with patch.dict(os.environ, env), \
+             patch("urllib.request.urlopen", blocked), \
              patch("time.sleep"), \
-             patch("sys.argv", ["inverter_control.py", "--mode", "auto"]), \
-             patch("sys.exit"):
+             patch("sys.argv", ["inverter_control.py", "--mode", "auto", "--dry-run"]), \
+             patch("sys.exit") as mock_exit:
             runpy.run_path(
                 os.path.join(os.path.dirname(__file__), "..", "scripts", "inverter_control.py"),
                 run_name="__main__",
             )
+        mock_exit.assert_called()  # main() ran via the guard
+        for c in blocked.call_args_list:
+            target = c.args[0]
+            url = getattr(target, "full_url", target)
+            self.assertNotIn("10.0.0.10", url)        # the live inverter
+            self.assertNotIn("localhost:8123", url)   # the live Home Assistant
 
 
 # ─── calc_adaptive_power ──────────────────────────────────────────────────────
@@ -1343,6 +1378,195 @@ class TestStatusWithGrid(unittest.TestCase):
         self.assertIn("grid_w", result)
         self.assertEqual(result["grid_w"], -2000)
         self.assertEqual(result["grid_export_today_kwh"], 15.0)
+
+
+# ─── Dynamic export-window floor ──────────────────────────────────────────────
+
+from datetime import datetime as _dt, timedelta as _td
+
+
+def _sunny_radiation(start, hours=120):
+    """0.7 kWh/m2 per hour 07:00-16:59 (7 kWh/m2/day), 0 at night."""
+    out = {}
+    for i in range(hours):
+        t = start + _td(hours=i)
+        out[t] = 0.7 if 7 <= t.hour < 17 else 0.0
+    return out
+
+
+class TestGetWindowFloor(unittest.TestCase):
+
+    def setUp(self):
+        ic._reset_window_floor_cache()
+        self.now = _dt(2026, 11, 23, 19, 10)
+        self.rad = _sunny_radiation(_dt(2026, 11, 23, 0, 0))
+        self.tmp = _tempfile.TemporaryDirectory()
+        self.patchers = [
+            patch.object(ic, "EXPORT_WINDOW", "17:00-21:00"),
+            patch.object(ic, "RADIATION_CACHE_FILE", os.path.join(self.tmp.name, "rad.json")),
+            patch.object(ic, "LOAD_PROFILE_FILE", os.path.join(self.tmp.name, "lp.json")),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patchers:
+            p.stop()
+        self.tmp.cleanup()
+        ic._reset_window_floor_cache()
+
+    def _floor(self, when, rad=None, profile=None):
+        ic._reset_window_floor_cache()
+        prof = profile if profile is not None else {h: 1.0 for h in range(24)}
+        with patch.object(ic.wfl, "fetch_radiation", return_value=rad or self.rad), \
+             patch.object(ic.wfl, "load_profile_cached", return_value=prof):
+            return ic.get_window_floor(when)
+
+    def test_fetch_error_uses_cached_forecast(self):
+        first = self._floor(self.now)
+        ic._reset_window_floor_cache()
+        with patch.object(ic.wfl, "fetch_radiation", side_effect=OSError("Connection reset by peer")), \
+             patch.object(ic.wfl, "load_profile_cached", return_value={h: 1.0 for h in range(24)}):
+            again = ic.get_window_floor(self.now)
+        self.assertEqual(again["floor_soc"], first["floor_soc"])
+        self.assertEqual(again["source"], "forecast-cached")
+
+    def test_outside_window_reports_upcoming_window(self):
+        # at 10:00 the floor shown is the one the 17:00 window will start with
+        self.assertEqual(self._floor(_dt(2026, 11, 23, 10, 0))["floor_soc"],
+                         self._floor(_dt(2026, 11, 23, 17, 0))["floor_soc"])
+
+    def test_after_window_reports_next_days_window(self):
+        self.assertEqual(self._floor(_dt(2026, 11, 23, 22, 0))["floor_soc"],
+                         self._floor(_dt(2026, 11, 24, 17, 0))["floor_soc"])
+
+    def test_in_window_no_pv_credit_before_window_end(self):
+        evening_sun = dict(self.rad)
+        evening_sun[_dt(2026, 11, 23, 17, 0)] = 3.0
+        evening_sun[_dt(2026, 11, 23, 18, 0)] = 3.0
+        at = _dt(2026, 11, 23, 17, 5)
+        self.assertEqual(self._floor(at, rad=evening_sun)["floor_soc"],
+                         self._floor(at)["floor_soc"])
+
+    def test_module_missing_falls_back(self):
+        with patch.object(ic, "wfl", None):
+            r = ic.get_window_floor(self.now)
+        self.assertEqual((r["floor_soc"], r["source"]), (40.0, "fallback"))
+
+    def test_env_flag_values(self):
+        for raw, want in (("0", False), ("false", False), ("OFF", False), ("no", False),
+                          ("1", True), ("yes", True), ("", True)):
+            with patch.dict(os.environ, {"X_FLAG": raw}):
+                self.assertEqual(ic._env_flag("X_FLAG", True), want, raw)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(ic._env_flag("X_FLAG", True))
+
+    def test_disabled_returns_static(self):
+        with patch.object(ic, "WINDOW_DYNAMIC_FLOOR", False), \
+             patch.object(ic.wfl, "fetch_radiation") as fr:
+            r = ic.get_window_floor(self.now)
+        self.assertEqual((r["floor_soc"], r["source"]), (30.0, "static"))
+        fr.assert_not_called()
+
+    def test_fetch_error_uses_fallback(self):
+        with patch.object(ic.wfl, "fetch_radiation", side_effect=OSError("timeout")), \
+             patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
+            r = ic.get_window_floor(self.now)
+        self.assertEqual((r["floor_soc"], r["source"]), (40.0, "fallback"))
+        self.assertIn("forecast unavailable", r["reason"])
+
+    def test_forecast_path_light_load_clamps_to_min(self):
+        # 0.5 kW x 1.15 x 12 h (19:00-07:00) = 6.9 kWh = 15 % -> raw 25 % -> clamped to 30 %
+        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
+            r = ic.get_window_floor(self.now)
+        self.assertEqual((r["floor_soc"], r["source"]), (30.0, "forecast"))
+
+    def test_forecast_path_heavy_load_raises_floor(self):
+        # 1.0 kW x 1.15 x 12 h = 13.8 kWh = 30 % of 46 -> 40 %
+        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "load_profile_cached", return_value={h: 1.0 for h in range(24)}):
+            r = ic.get_window_floor(self.now)
+        self.assertAlmostEqual(r["floor_soc"], 40.0, delta=0.2)
+
+    def test_no_profile_uses_flat_load(self):
+        # flat 0.9 kW x 1.15 x 12 h = 12.42 kWh = 27.0 % -> 37.0 %
+        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "load_profile_cached", return_value=None):
+            r = ic.get_window_floor(self.now)
+        self.assertEqual(r["source"], "forecast")
+        self.assertAlmostEqual(r["floor_soc"], 37.0, delta=0.2)
+        self.assertIn("flat", r["reason"])
+
+    def test_missing_token_skips_history_fetch(self):
+        def run_fetch(path, max_age, fetch):
+            return fetch()
+        with patch.object(ic, "HA_TOKEN_FILE", "/nonexistent/.ha_token"), \
+             patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "fetch_load_history") as flh, \
+             patch.object(ic.wfl, "load_profile_cached", side_effect=run_fetch):
+            r = ic.get_window_floor(self.now)
+        flh.assert_not_called()
+        self.assertIn("flat", r["reason"])
+
+    def test_profile_cache_path_and_age(self):
+        with patch.object(ic, "LOAD_PROFILE_FILE", "/tmp/somewhere/lp.json"), \
+             patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "load_profile_cached", return_value=None) as lpc:
+            ic.get_window_floor(self.now)
+        self.assertEqual(lpc.call_args[0][:2], ("/tmp/somewhere/lp.json", 86400))
+
+    def test_memoised_one_fetch_per_run(self):
+        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad) as fr, \
+             patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
+            ic.get_window_floor(self.now)
+            ic.get_window_floor(self.now)
+        self.assertEqual(fr.call_count, 1)
+
+
+class TestDecideActionDynamicFloor(unittest.TestCase):
+    """Inside the export window, decide_action honours the dynamic floor."""
+
+    def setUp(self):
+        self.patchers = [
+            patch.object(ic, "EXPORT_WINDOW", "17:00-21:00"),
+            patch.object(ic, "in_export_window", return_value=True),
+            patch.object(ic, "get_window_floor",
+                         return_value={"floor_soc": 45.0, "source": "forecast", "reason": "x"}),
+            patch.object(ic, "_load_advice", return_value={}),
+            patch.object(ic, "get_solar_forecast", return_value={}),
+            patch.object(ic, "get_forecast_earn", return_value=[]),
+        ]
+        for p in self.patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patchers:
+            p.stop()
+
+    def test_below_dynamic_floor_holds(self):
+        self.assertEqual(ic.decide_action(10.0, 40, -10.0), "self_consumption")
+
+    def test_above_dynamic_floor_discharges(self):
+        self.assertEqual(ic.decide_action(10.0, 50, -10.0), "discharge")
+
+
+class TestSaveStateWindowFloor(unittest.TestCase):
+
+    def test_export_window_reports_floor(self):
+        m = mock_open()
+        with patch("builtins.open", m), \
+             patch.dict(os.environ, {"STATE_FILE": "/tmp/test_state.json"}), \
+             patch.object(ic, "EXPORT_WINDOW", "17:00-21:00"), \
+             patch.object(ic, "in_export_window", return_value=True), \
+             patch.object(ic, "get_solar_forecast", return_value={}), \
+             patch.object(ic, "get_window_floor",
+                          return_value={"floor_soc": 45.0, "source": "forecast", "reason": "x"}):
+            ic.save_state("discharge", 30.0, 50, -10.0)
+        written = "".join(c.args[0] for c in m().write.call_args_list)
+        ew = json.loads(written)["export_window"]
+        self.assertEqual((ew["floor_soc"], ew["floor_source"], ew["floor_reason"]),
+                         (45.0, "forecast", "x"))
 
 
 if __name__ == "__main__":
