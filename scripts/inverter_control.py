@@ -121,7 +121,7 @@ WINDOW_FALLBACK_LOAD_KW = float(os.environ.get("WINDOW_FALLBACK_LOAD_KW", "0.9")
 # forecast above WINDOW_AC_TEMP_C adds WINDOW_AC_KW to the overnight need.
 WINDOW_AC_TEMP_C = float(os.environ.get("WINDOW_AC_TEMP_C", "25"))
 WINDOW_AC_KW = float(os.environ.get("WINDOW_AC_KW", "5.3"))     # measured 2026-12-03; 0 = off
-WINDOW_AC_HOURS = int(os.environ.get("WINDOW_AC_HOURS", "2"))
+WINDOW_AC_HOURS = float(os.environ.get("WINDOW_AC_HOURS", "2"))   # fractions OK, e.g. 1.5
 INVERTER_MIN_SOC = float(os.environ.get("INVERTER_MIN_SOC", "10"))
 LOAD_PROFILE_FILE = os.environ.get("LOAD_PROFILE_FILE", "/ha-smartshift/.load_profile.json")
 LOAD_PROFILE_MAX_AGE_S = 86400

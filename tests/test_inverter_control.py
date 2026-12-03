@@ -1647,6 +1647,24 @@ class TestGetWindowFloor(unittest.TestCase):
             off = self._floor(self.now, temp=self.HOT)
         self.assertEqual(off["floor_soc"], self._floor(self.now)["floor_soc"])
 
+    def test_fractional_ac_hours_env_loads(self):
+        # "1 or 2 hours" -> WINDOW_AC_HOURS=1.5 is a natural setting; it must not
+        # crash the module at import. runpy loads a fresh copy (not __main__), isolated.
+        import runpy
+        tmp = _tempfile.mkdtemp(prefix="smartshift-acenv-")
+        env = {"WINDOW_AC_HOURS": "1.5", "INVERTER_URL": "https://127.0.0.1:9",
+               "HA_URL": "http://127.0.0.1:9", "EXPORT_WINDOW": "",
+               "STATE_FILE": os.path.join(tmp, ".current_state.json"),
+               "BMS_FLOOR_FILE": os.path.join(tmp, ".bms_floor.json"),
+               "ADVICE_FILE": os.path.join(tmp, ".ai_advice.json"),
+               "LOAD_PROFILE_FILE": os.path.join(tmp, "lp.json"),
+               "RADIATION_CACHE_FILE": os.path.join(tmp, "rad.json")}
+        with patch.dict(os.environ, env), \
+             patch("urllib.request.urlopen", MagicMock(side_effect=OSError("network disabled"))):
+            g = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "scripts",
+                                            "inverter_control.py"), run_name="ic_env_probe")
+        self.assertEqual(g["WINDOW_AC_HOURS"], 1.5)
+
 
 class TestDecideActionDynamicFloor(unittest.TestCase):
     """Inside the export window, decide_action honours the dynamic floor."""

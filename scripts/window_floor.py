@@ -88,7 +88,7 @@ class FloorConfig:
     horizon_h: int = 72
     ac_temp_c: float = 25.0        # hour after the window forecast above this -> AC runs then
     ac_kw: float = 5.3             # AC draw on top of the profile (measured 2026-12-03); 0 = off
-    ac_hours: int = 2              # hours from the window end the AC may run
+    ac_hours: float = 2.0          # hours from the window end the AC may run (fractions OK)
 
 
 @dataclass
@@ -135,8 +135,9 @@ def compute_window_floor(now: datetime, radiation: dict[datetime, float],
         ac_hours = [(i, t) for i, t in enumerate(hours)
                     if pv_from <= t < ac_end and temperature.get(t) is not None
                     and temperature[t] > cfg.ac_temp_c]
-    for i, _ in ac_hours:
-        load[i] += cfg.ac_kw
+    for i, t in ac_hours:
+        # a fractional span (e.g. 1.5 h) counts only part of its last hour
+        load[i] += cfg.ac_kw * min(1.0, (ac_end - t) / timedelta(hours=1))
     ac_desc = ""
     if ac_hours:
         hours_txt = ", ".join(f"{t:%H}h" for _, t in ac_hours)
@@ -188,13 +189,18 @@ def parse_temperature(payload: dict) -> dict[datetime, float]:
     """open-meteo hourly payload -> {naive local hour-start: deg C}.
 
     temperature_2m is the value AT the stamped time (not a preceding-hour mean
-    like radiation), so 21:00 belongs to the hour starting 21:00. Missing
-    values are dropped; a payload without temperature_2m gives {}.
+    like radiation), so 21:00 belongs to the hour starting 21:00. Missing or
+    unusable values are dropped and a payload without temperature_2m gives {}:
+    bad temperature data must never cost the radiation forecast.
     """
     hourly = payload["hourly"]
-    return {datetime.fromisoformat(t): float(v)
-            for t, v in zip(hourly["time"], hourly.get("temperature_2m", []))
-            if v is not None}
+    out = {}
+    for t, v in zip(hourly["time"], hourly.get("temperature_2m") or []):
+        try:
+            out[datetime.fromisoformat(t)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def fetch_forecast(lat: float, lon: float, days: int = 5, timeout: int = 10) -> Forecast:

@@ -195,6 +195,19 @@ class TestComputeWindowFloor(unittest.TestCase):
         self.assertEqual(r.floor_soc, self._ac().floor_soc)
         self.assertNotIn("AC", r.reason)
 
+    def test_hot_afternoon_cool_evening_no_ac(self):
+        # spec example 2026-12-04: hot while exporting, 24.3°C at 21h/22h -> no AC reserve
+        r = self._ac({dt.datetime(2026, 11, 23, 19, 0): 34.8, dt.datetime(2026, 11, 23, 20, 0): 33.0,
+                      self.AC_END: 24.3, self.AC_END + dt.timedelta(hours=1): 24.3})
+        self.assertEqual(r.floor_soc, self._ac().floor_soc)
+        self.assertNotIn("AC", r.reason)
+
+    def test_fractional_ac_hours_prorates_last_hour(self):
+        # 1.5 h x 5.3 kW = 7.95 kWh = 17.3 % of 46 kWh: 21h in full, half of 22h
+        base, ac = self._ac(), self._ac(self.HOT, ac_hours=1.5)
+        self.assertAlmostEqual(ac.floor_soc - base.floor_soc, 17.3, delta=0.2)
+        self.assertIn("AC +5.3 kW at 21h, 22h", ac.reason)
+
     def test_missing_temperature_no_ac(self):
         # no temperature at all (None) or none for these hours ({}) -> plain floor, no error
         plain, empty = self._ac(None), self._ac({})
@@ -243,6 +256,13 @@ class TestParseAndFetchRadiation(unittest.TestCase):
                               "temperature_2m": [29.8, None]}}
         self.assertEqual(wf.parse_temperature(payload), {dt.datetime(2026, 12, 3, 21): 29.8})
         self.assertEqual(wf.parse_temperature({"hourly": {"time": []}}), {})
+
+    def test_parse_temperature_tolerates_bad_values(self):
+        # bad temperature data must never cost the radiation forecast (spec anti-goal)
+        times = ["2026-12-03T21:00", "2026-12-03T22:00"]
+        self.assertEqual(wf.parse_temperature({"hourly": {"time": times, "temperature_2m": None}}), {})
+        self.assertEqual(wf.parse_temperature({"hourly": {"time": times, "temperature_2m": ["n/a", 28.5]}}),
+                         {dt.datetime(2026, 12, 3, 22): 28.5})
 
     def test_fetch_forecast_url(self):
         body = json.dumps({"hourly": {"time": ["2026-11-24T12:00"],
