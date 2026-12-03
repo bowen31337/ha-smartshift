@@ -189,55 +189,80 @@ class TestParseAndFetchRadiation(unittest.TestCase):
         self.assertEqual(wf.parse_radiation(payload),
                          {dt.datetime(2026, 11, 24, 11): 0.8, dt.datetime(2026, 11, 24, 12): 0.0})
 
-    def test_fetch_radiation_url(self):
+    def test_parse_temperature_no_shift_and_none(self):
+        # temperature_2m is the value AT the stamped time: 21:00 belongs to the 21:00 hour
+        payload = {"hourly": {"time": ["2026-12-03T21:00", "2026-12-03T22:00"],
+                              "temperature_2m": [29.8, None]}}
+        self.assertEqual(wf.parse_temperature(payload), {dt.datetime(2026, 12, 3, 21): 29.8})
+        self.assertEqual(wf.parse_temperature({"hourly": {"time": []}}), {})
+
+    def test_fetch_forecast_url(self):
         body = json.dumps({"hourly": {"time": ["2026-11-24T12:00"],
-                                      "shortwave_radiation": [500]}}).encode()
+                                      "shortwave_radiation": [500],
+                                      "temperature_2m": [27.5]}}).encode()
         resp = MagicMock()
         resp.read.return_value = body
         resp.__enter__ = lambda self: self
         resp.__exit__ = MagicMock(return_value=False)
         with patch("urllib.request.urlopen", return_value=resp) as m:
-            out = wf.fetch_radiation(-33.7114, 150.9457)
+            out = wf.fetch_forecast(-33.7114, 150.9457)
+        self.assertEqual(m.call_count, 1)  # one request for both variables
         arg = m.call_args[0][0]
         url = getattr(arg, "full_url", arg)
-        for part in ("forecast_days=5", "hourly=shortwave_radiation",
+        for part in ("forecast_days=5", "hourly=shortwave_radiation,temperature_2m",
                      "timezone=Australia/Sydney", "latitude=-33.7114", "longitude=150.9457"):
             self.assertIn(part, url)
-        self.assertEqual(out, {dt.datetime(2026, 11, 24, 11): 0.5})
+        self.assertEqual(out, wf.Forecast({dt.datetime(2026, 11, 24, 11): 0.5},
+                                          {dt.datetime(2026, 11, 24, 12): 27.5}))
 
 
-class TestRadiationCached(unittest.TestCase):
-    """radiation_cached(): fresh forecast when possible, last good one (< max age) when not."""
+class TestForecastCached(unittest.TestCase):
+    """forecast_cached(): fresh forecast when possible, last good one (< max age) when not."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "rad.json")
-        self.data = {dt.datetime(2026, 11, 24, 11): 0.8}
+        self.data = wf.Forecast({dt.datetime(2026, 11, 24, 11): 0.8})
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_fetch_ok_returns_fresh_and_writes_cache(self):
-        out, cached = wf.radiation_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
+        out, cached = wf.forecast_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
         self.assertEqual((out, cached), (self.data, False))
         with open(self.path) as f:
-            self.assertEqual(json.load(f), {"fetched_at": 1000, "radiation": {"2026-11-24T11:00:00": 0.8}})
+            self.assertEqual(json.load(f), {"fetched_at": 1000, "radiation": {"2026-11-24T11:00:00": 0.8},
+                                            "temperature": {}})
 
     def test_fetch_fails_uses_fresh_cache(self):
-        wf.radiation_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
-        out, cached = wf.radiation_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")),
-                                          now_ts=1000 + 3600)
+        wf.forecast_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
+        out, cached = wf.forecast_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")),
+                                         now_ts=1000 + 3600)
         self.assertEqual((out, cached), (self.data, True))
 
     def test_fetch_fails_stale_cache_raises(self):
-        wf.radiation_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
+        wf.forecast_cached(self.path, 86400, MagicMock(return_value=self.data), now_ts=1000)
         with self.assertRaises(OSError):
-            wf.radiation_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")),
-                                now_ts=1000 + 86400 + 1)
+            wf.forecast_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")),
+                               now_ts=1000 + 86400 + 1)
 
     def test_fetch_fails_no_cache_raises(self):
         with self.assertRaises(OSError):
-            wf.radiation_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")), now_ts=1000)
+            wf.forecast_cached(self.path, 86400, MagicMock(side_effect=OSError("reset")), now_ts=1000)
+
+    def test_cache_round_trips_temperature(self):
+        fc = wf.Forecast({dt.datetime(2026, 11, 24, 11): 0.8}, {dt.datetime(2026, 12, 3, 21): 29.8})
+        wf.forecast_cached(self.path, 86400, MagicMock(return_value=fc), now_ts=1000)
+        out, cached = wf.forecast_cached(self.path, 86400, MagicMock(side_effect=OSError("x")), now_ts=2000)
+        self.assertEqual((out, cached), (fc, True))
+
+    def test_old_cache_without_temperature(self):
+        # a cache written before temperature was added must still load (no AC adjustment)
+        with open(self.path, "w") as f:
+            json.dump({"fetched_at": 1000, "radiation": {"2026-11-24T11:00:00": 0.8}}, f)
+        out, cached = wf.forecast_cached(self.path, 86400, MagicMock(side_effect=OSError("x")), now_ts=2000)
+        self.assertEqual((out.radiation, out.temperature, cached),
+                         ({dt.datetime(2026, 11, 24, 11): 0.8}, {}, True))
 
 
 class TestBuildLoadProfile(unittest.TestCase):

@@ -992,9 +992,9 @@ def get_window_floor(now: datetime = None) -> dict:
             now = now or datetime.now()
             bounds = _window_bounds(now)
             sim_start, pv_from = (max(now, bounds[0]), bounds[1]) if bounds else (now, None)
-            radiation, from_cache = wfl.radiation_cached(
+            forecast, from_cache = wfl.forecast_cached(
                 RADIATION_CACHE_FILE, RADIATION_CACHE_MAX_AGE_S,
-                lambda: wfl.fetch_radiation(LATITUDE, LONGITUDE))
+                lambda: wfl.fetch_forecast(LATITUDE, LONGITUDE))
             profile = wfl.load_profile_cached(LOAD_PROFILE_FILE, LOAD_PROFILE_MAX_AGE_S,
                                               _fetch_load_profile)
             note = " (cached forecast)" if from_cache else ""
@@ -1006,7 +1006,7 @@ def get_window_floor(now: datetime = None) -> dict:
                 floor_min=WINDOW_FLOOR_SOC, floor_max=WINDOW_FLOOR_MAX,
                 pv_kwh_per_rad=PV_KWH_PER_RAD, pv_derate=WINDOW_PV_DERATE,
                 load_margin=WINDOW_LOAD_MARGIN)
-            fr = wfl.compute_window_floor(sim_start, radiation, profile, cfg, pv_from=pv_from)
+            fr = wfl.compute_window_floor(sim_start, forecast.radiation, profile, cfg, pv_from=pv_from)
             result = {"floor_soc": fr.floor_soc,
                       "source": fr.source + ("-cached" if from_cache else ""),
                       "reason": fr.reason + note}

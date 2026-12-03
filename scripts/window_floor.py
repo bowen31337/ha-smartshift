@@ -16,7 +16,7 @@ import os
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Sequence
 
@@ -141,7 +141,14 @@ def compute_window_floor(now: datetime, radiation: dict[datetime, float],
     return FloorResult(round(floor, 1), "forecast", reason)
 
 
-# ─── Inputs: solar forecast ───────────────────────────────────────────────────
+# ─── Inputs: solar + temperature forecast ─────────────────────────────────────
+
+@dataclass
+class Forecast:
+    """One open-meteo request: naive local hour-start -> value."""
+    radiation: dict[datetime, float]                                    # kWh/m2
+    temperature: dict[datetime, float] = field(default_factory=dict)   # deg C
+
 
 def parse_radiation(payload: dict) -> dict[datetime, float]:
     """open-meteo hourly payload -> {naive local hour-start: kWh/m2}.
@@ -154,20 +161,39 @@ def parse_radiation(payload: dict) -> dict[datetime, float]:
             for t, r in zip(hourly["time"], hourly["shortwave_radiation"])}
 
 
-def fetch_radiation(lat: float, lon: float, days: int = 5, timeout: int = 10) -> dict[datetime, float]:
-    """Hourly shortwave radiation forecast (local time). Raises on any error."""
-    url = (f"{OPEN_METEO_URL}?latitude={lat}&longitude={lon}&hourly=shortwave_radiation"
+def parse_temperature(payload: dict) -> dict[datetime, float]:
+    """open-meteo hourly payload -> {naive local hour-start: deg C}.
+
+    temperature_2m is the value AT the stamped time (not a preceding-hour mean
+    like radiation), so 21:00 belongs to the hour starting 21:00. Missing
+    values are dropped; a payload without temperature_2m gives {}.
+    """
+    hourly = payload["hourly"]
+    return {datetime.fromisoformat(t): float(v)
+            for t, v in zip(hourly["time"], hourly.get("temperature_2m", []))
+            if v is not None}
+
+
+def fetch_forecast(lat: float, lon: float, days: int = 5, timeout: int = 10) -> Forecast:
+    """Hourly radiation + temperature forecast (local time), one request. Raises on any error."""
+    url = (f"{OPEN_METEO_URL}?latitude={lat}&longitude={lon}"
+           f"&hourly=shortwave_radiation,temperature_2m"
            f"&timezone=Australia/Sydney&forecast_days={days}")
     with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return parse_radiation(json.loads(resp.read()))
+        payload = json.loads(resp.read())
+    return Forecast(parse_radiation(payload), parse_temperature(payload))
 
 
-def radiation_cached(cache_path: str, max_age_s: int,
-                     fetch: Callable[[], dict[datetime, float]],
-                     now_ts: float | None = None) -> tuple[dict[datetime, float], bool]:
-    """(radiation, from_cache). Fetches fresh every time and saves it; if the
+def _decode_hours(d: dict) -> dict[datetime, float]:
+    return {datetime.fromisoformat(k): float(v) for k, v in d.items()}
+
+
+def forecast_cached(cache_path: str, max_age_s: int, fetch: Callable[[], Forecast],
+                    now_ts: float | None = None) -> tuple[Forecast, bool]:
+    """(forecast, from_cache). Fetches fresh every time and saves it; if the
     fetch fails, returns the last good forecast when it is younger than
-    max_age_s. Re-raises the fetch error when there is no usable cache."""
+    max_age_s. Re-raises the fetch error when there is no usable cache.
+    A cache written before temperature was added loads with temperature {}."""
     now_ts = time.time() if now_ts is None else now_ts
     try:
         data = fetch()
@@ -176,8 +202,8 @@ def radiation_cached(cache_path: str, max_age_s: int,
             with open(cache_path) as f:
                 cache = json.load(f)
             if now_ts - float(cache["fetched_at"]) < max_age_s:
-                return {datetime.fromisoformat(k): float(v)
-                        for k, v in cache["radiation"].items()}, True
+                return Forecast(_decode_hours(cache["radiation"]),
+                                _decode_hours(cache.get("temperature", {}))), True
         except Exception:
             pass
         raise err
@@ -185,7 +211,8 @@ def radiation_cached(cache_path: str, max_age_s: int,
         tmp = f"{cache_path}.tmp"
         with open(tmp, "w") as f:
             json.dump({"fetched_at": now_ts,
-                       "radiation": {k.isoformat(): v for k, v in data.items()}}, f)
+                       "radiation": {k.isoformat(): v for k, v in data.radiation.items()},
+                       "temperature": {k.isoformat(): v for k, v in data.temperature.items()}}, f)
         os.replace(tmp, cache_path)
     except OSError:
         pass

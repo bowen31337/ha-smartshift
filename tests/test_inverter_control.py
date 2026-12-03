@@ -1519,17 +1519,17 @@ class TestGetWindowFloor(unittest.TestCase):
         self.tmp.cleanup()
         ic._reset_window_floor_cache()
 
-    def _floor(self, when, rad=None, profile=None):
+    def _floor(self, when, rad=None, profile=None, temp=None):
         ic._reset_window_floor_cache()
         prof = profile if profile is not None else {h: 1.0 for h in range(24)}
-        with patch.object(ic.wfl, "fetch_radiation", return_value=rad or self.rad), \
+        with patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(rad or self.rad, temp or {})), \
              patch.object(ic.wfl, "load_profile_cached", return_value=prof):
             return ic.get_window_floor(when)
 
     def test_fetch_error_uses_cached_forecast(self):
         first = self._floor(self.now)
         ic._reset_window_floor_cache()
-        with patch.object(ic.wfl, "fetch_radiation", side_effect=OSError("Connection reset by peer")), \
+        with patch.object(ic.wfl, "fetch_forecast", side_effect=OSError("Connection reset by peer")), \
              patch.object(ic.wfl, "load_profile_cached", return_value={h: 1.0 for h in range(24)}):
             again = ic.get_window_floor(self.now)
         self.assertEqual(again["floor_soc"], first["floor_soc"])
@@ -1567,13 +1567,13 @@ class TestGetWindowFloor(unittest.TestCase):
 
     def test_disabled_returns_static(self):
         with patch.object(ic, "WINDOW_DYNAMIC_FLOOR", False), \
-             patch.object(ic.wfl, "fetch_radiation") as fr:
+             patch.object(ic.wfl, "fetch_forecast") as fr:
             r = ic.get_window_floor(self.now)
         self.assertEqual((r["floor_soc"], r["source"]), (30.0, "static"))
         fr.assert_not_called()
 
     def test_fetch_error_uses_fallback(self):
-        with patch.object(ic.wfl, "fetch_radiation", side_effect=OSError("timeout")), \
+        with patch.object(ic.wfl, "fetch_forecast", side_effect=OSError("timeout")), \
              patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
             r = ic.get_window_floor(self.now)
         self.assertEqual((r["floor_soc"], r["source"]), (40.0, "fallback"))
@@ -1581,21 +1581,21 @@ class TestGetWindowFloor(unittest.TestCase):
 
     def test_forecast_path_light_load_clamps_to_min(self):
         # 0.5 kW x 1.15 x 12 h (19:00-07:00) = 6.9 kWh = 15 % -> raw 25 % -> clamped to 30 %
-        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+        with patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)), \
              patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
             r = ic.get_window_floor(self.now)
         self.assertEqual((r["floor_soc"], r["source"]), (30.0, "forecast"))
 
     def test_forecast_path_heavy_load_raises_floor(self):
         # 1.0 kW x 1.15 x 12 h = 13.8 kWh = 30 % of 46 -> 40 %
-        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+        with patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)), \
              patch.object(ic.wfl, "load_profile_cached", return_value={h: 1.0 for h in range(24)}):
             r = ic.get_window_floor(self.now)
         self.assertAlmostEqual(r["floor_soc"], 40.0, delta=0.2)
 
     def test_no_profile_uses_flat_load(self):
         # flat 0.9 kW x 1.15 x 12 h = 12.42 kWh = 27.0 % -> 37.0 %
-        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+        with patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)), \
              patch.object(ic.wfl, "load_profile_cached", return_value=None):
             r = ic.get_window_floor(self.now)
         self.assertEqual(r["source"], "forecast")
@@ -1606,7 +1606,7 @@ class TestGetWindowFloor(unittest.TestCase):
         def run_fetch(path, max_age, fetch):
             return fetch()
         with patch.object(ic, "HA_TOKEN_FILE", "/nonexistent/.ha_token"), \
-             patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)), \
              patch.object(ic.wfl, "fetch_load_history") as flh, \
              patch.object(ic.wfl, "load_profile_cached", side_effect=run_fetch):
             r = ic.get_window_floor(self.now)
@@ -1615,13 +1615,13 @@ class TestGetWindowFloor(unittest.TestCase):
 
     def test_profile_cache_path_and_age(self):
         with patch.object(ic, "LOAD_PROFILE_FILE", "/tmp/somewhere/lp.json"), \
-             patch.object(ic.wfl, "fetch_radiation", return_value=self.rad), \
+             patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)), \
              patch.object(ic.wfl, "load_profile_cached", return_value=None) as lpc:
             ic.get_window_floor(self.now)
         self.assertEqual(lpc.call_args[0][:2], ("/tmp/somewhere/lp.json", 86400))
 
     def test_memoised_one_fetch_per_run(self):
-        with patch.object(ic.wfl, "fetch_radiation", return_value=self.rad) as fr, \
+        with patch.object(ic.wfl, "fetch_forecast", return_value=ic.wfl.Forecast(self.rad)) as fr, \
              patch.object(ic.wfl, "load_profile_cached", return_value={h: 0.5 for h in range(24)}):
             ic.get_window_floor(self.now)
             ic.get_window_floor(self.now)
