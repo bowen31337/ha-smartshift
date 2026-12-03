@@ -62,7 +62,8 @@ SOLAR_PRESERVE_LOW = float(os.environ.get("SOLAR_PRESERVE_LOW", "15"))  # Solar 
 SOLAR_PRESERVE_HIGH = float(os.environ.get("SOLAR_PRESERVE_HIGH", "20")) # Solar window end — start releasing
 
 # Safety limits
-SOC_MIN = float(os.environ.get("SOC_MIN", "5"))    # Never discharge below (overridden by BMS detection)
+SOC_MIN = float(os.environ.get("SOC_MIN", "5"))    # Never discharge below (raised to the inverter's own min SoC at run time)
+SOC_MIN_ENV = SOC_MIN
 SOC_MAX = float(os.environ.get("SOC_MAX", "95"))   # Never charge above
 
 # ─── Clock-driven export window ───────────────────────────────────────────────
@@ -125,59 +126,67 @@ RADIATION_CACHE_MAX_AGE_S = 86400
 # State file path (must be defined BEFORE referencing)
 STATE_FILE = os.environ.get("STATE_FILE", "/ha-smartshift/.current_state.json")
 
-# BMS floor auto-detection: the inverter firmware refuses discharge below a
-# certain SoC (typically 10%). The API doesn't expose this value, so we detect
-# it empirically: when discharge mode is active but bst=1 (standby) and pb≈0,
-# the current SoC IS the BMS floor. Cache it to avoid re-detecting every cycle.
+# Inverter discharge floor. The inverter stops discharging at its configured
+# minimum SoC, which getdev.cgi?device=4 reports as `discharge_max` (the
+# firmware's name for it; HA's Solplanet integration shows the same field as
+# number.*_soc_min). SOC_MIN follows it, never below the env value, so the
+# controller doesn't plan discharge the inverter won't deliver. Each run is a
+# fresh process, so the value is cached on disk; when the inverter can't be
+# read, a stale cache still beats the env default.
+# (Replaces an empirical detector that never ran: both callers passed
+# current_mode="check", which its discharge-mode guard could not match.)
 BMS_FLOOR_FILE = os.environ.get("BMS_FLOOR_FILE", STATE_FILE.replace("current_state", "bms_floor"))
+BMS_FLOOR_MAX_AGE_S = int(os.environ.get("BMS_FLOOR_MAX_AGE_S", str(6 * 3600)))
 
-def detect_bms_floor(battery: dict, current_mode: str = "") -> float:
-    """Auto-detect the BMS minimum SoC from inverter behavior.
-    
-    When discharge mode is active but battery is standby (bst=1, pb≈0),
-    the current SoC is the BMS hard floor. Cache and return it.
-    Falls back to SOC_MIN env var if detection not possible.
+
+def read_inverter_soc_min() -> tuple[float | None, str]:
+    """The inverter's configured min SoC (%) and where it came from.
+
+    Fresh cache -> live read (refreshes the cache) -> stale cache -> (None, why).
     """
-    global SOC_MIN
-    raw = battery.get("raw", {})
-    bst = int(raw.get("bst", 0))  # 1 = standby
-    pb = abs(int(raw.get("pb", 0)))
-    soc = battery.get("soc", 0)
-    
-    # Check cached value first
+    now_ts = time.time()
+    cached = None
     try:
-        if os.path.exists(BMS_FLOOR_FILE):
-            with open(BMS_FLOOR_FILE) as f:
-                cached = json.load(f)
-            if cached.get("soc_min") and cached.get("source") == "bms_detection":
-                detected = float(cached["soc_min"])
-                if detected > SOC_MIN:
-                    SOC_MIN = detected
-                    log.info(f"BMS floor (cached): {detected}% from {cached.get('detected_at','?')}")
-                    return detected
-    except Exception:
+        with open(BMS_FLOOR_FILE) as f:
+            c = json.load(f)
+        if c.get("source") == "inverter_config":
+            cached = (float(c["soc_min"]), float(c["read_at_ts"]))
+    except (OSError, ValueError, KeyError, TypeError):
         pass
-    
-    # Detect: battery standby while discharge is active → BMS floor
-    if bst == 1 and pb <= 50 and current_mode in ("discharge", "home_backup") and soc > 0:
-        detected_soc = float(soc)
-        log.info(f"🔧 BMS floor detected: SoC={soc}%, bst={bst}, pb={pb}W → BMS refuses discharge at {detected_soc}%")
-        # Cache it
-        try:
-            with open(BMS_FLOOR_FILE, "w") as f:
-                json.dump({
-                    "soc_min": detected_soc,
-                    "source": "bms_detection",
-                    "detected_at": datetime.now(timezone.utc).isoformat(),
-                    "raw_bst": bst, "raw_pb": pb, "raw_soc": soc,
-                }, f, indent=2)
-        except Exception as e:
-            log.warning(f"Could not cache BMS floor: {e}")
-        if detected_soc > SOC_MIN:
-            SOC_MIN = detected_soc
-            return detected_soc
-    
-    return SOC_MIN
+    if cached and now_ts - cached[1] < BMS_FLOOR_MAX_AGE_S:
+        return cached[0], "inverter, cached"
+
+    url = f"{INVERTER_URL}/getdev.cgi?device=4&sn={INVERTER_SN}"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, context=_ssl_ctx, timeout=5) as resp:
+            value = float(json.loads(resp.read())["discharge_max"])
+        if not 0 < value < 100:
+            raise ValueError(f"discharge_max={value} out of range")
+    except Exception as e:
+        if cached:
+            return cached[0], f"inverter, stale cache (read failed: {e})"
+        return None, f"inverter read failed: {e}"
+
+    try:
+        with open(BMS_FLOOR_FILE, "w") as f:
+            json.dump({"soc_min": value, "source": "inverter_config", "read_at_ts": now_ts,
+                       "read_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
+    except OSError as e:
+        log.warning(f"Could not cache inverter min SoC: {e}")
+    return value, "inverter"
+
+
+def apply_inverter_soc_min() -> str:
+    """Set SOC_MIN = max(env SOC_MIN, inverter min SoC); return a log description."""
+    global SOC_MIN
+    value, source = read_inverter_soc_min()
+    if value is None:
+        SOC_MIN = SOC_MIN_ENV
+        return f"{SOC_MIN:g}% (env; {source})"
+    SOC_MIN = max(SOC_MIN_ENV, value)
+    return f"{SOC_MIN:g}% (env={SOC_MIN_ENV:g}%, inverter min SoC={value:g}% [{source}])"
+
 SOC_PEAK_RESERVE = float(os.environ.get("SOC_PEAK_RESERVE", "80"))  # Target SoC to have at peak start
 
 # Battery config (read from inverter, these are fallback defaults)
@@ -1101,9 +1110,6 @@ def decide_action(spot_price: float, soc: int, feed_in_price: float = 0.0) -> st
         )
         return "charge"
 
-    # Auto-detect BMS floor from inverter behavior
-    bms_floor = detect_bms_floor({"soc": soc, "raw": {}}, current_mode="check")
-    
     # Safety floor — absolute minimum (BMS or env override)
     if soc <= SOC_MIN:
         log.info(f"🔋 Battery critical: SoC={soc}% ≤ {SOC_MIN}% → self_consumption (grid covers load)")
@@ -1253,10 +1259,8 @@ def run(args) -> int:
     soc = battery["soc"]
     power = battery["power"]
 
-    # Auto-detect BMS floor from inverter behavior (bst + pb while discharging)
-    # This reads the cached detection or triggers new detection
-    detect_bms_floor(battery, current_mode="check")
-    log.info(f"Effective SOC_MIN: {SOC_MIN}% (env=5, BMS detection={'active' if SOC_MIN > 5 else 'pending'})")
+    # SOC_MIN follows the inverter's configured min SoC (cached, 6 h)
+    log.info(f"Effective SOC_MIN: {apply_inverter_soc_min()}")
 
     # ESP32 has limited concurrent connections — give it a moment after reads
     import time as _t; _t.sleep(1)

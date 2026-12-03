@@ -15,3 +15,4 @@ smartshift.log
 .ai_advice.json
 .load_profile.json
 .radiation_cache.json
+.bms_floor.json

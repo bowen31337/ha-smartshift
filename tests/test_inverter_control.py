@@ -402,6 +402,100 @@ class TestGetBatteryState(unittest.TestCase):
         self.assertIn("error", result)
 
 
+# ─── inverter min SoC (SOC_MIN floor) ─────────────────────────────────────────
+
+class TestInverterSocMin(unittest.TestCase):
+    """SOC_MIN follows the inverter's configured min SoC (getdev.cgi device=4
+    `discharge_max`), cached on disk; the env value is the lower bound."""
+
+    # Trimmed real reply from the ASW12kH-T3 (2026-12-03)
+    DEV4 = {"isn": "OE012K01Z2610013", "mod_r": 2, "discharge_max": 10, "charge_max": 100}
+
+    def setUp(self):
+        self.tmp = _tempfile.mkdtemp(prefix="smartshift-socmin-")
+        self.cache = os.path.join(self.tmp, ".bms_floor.json")
+        self.patches = [patch.object(ic, "BMS_FLOOR_FILE", self.cache),
+                        patch.object(ic, "SOC_MIN", 5.0),
+                        patch.object(ic, "SOC_MIN_ENV", 5.0)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+
+    def _write_cache(self, soc_min, age_s):
+        with open(self.cache, "w") as f:
+            json.dump({"soc_min": soc_min, "source": "inverter_config",
+                       "read_at_ts": time.time() - age_s}, f)
+
+    def test_reads_discharge_max_from_getdev_device4_and_caches(self):
+        resp = _make_response(json.dumps(self.DEV4).encode())
+        with patch("urllib.request.urlopen", return_value=resp) as m:
+            value, source = ic.read_inverter_soc_min()
+        self.assertEqual(value, 10.0)
+        self.assertEqual(source, "inverter")
+        self.assertIn("/getdev.cgi?device=4", m.call_args[0][0].full_url)
+        with open(self.cache) as f:
+            cached = json.load(f)
+        self.assertEqual(cached["soc_min"], 10.0)
+        self.assertEqual(cached["source"], "inverter_config")
+
+    def test_fresh_cache_skips_inverter(self):
+        self._write_cache(12, age_s=60)
+        with patch("urllib.request.urlopen", side_effect=AssertionError("must not call")):
+            value, source = ic.read_inverter_soc_min()
+        self.assertEqual(value, 12.0)
+        self.assertIn("cached", source)
+
+    def test_stale_cache_is_refreshed(self):
+        self._write_cache(12, age_s=ic.BMS_FLOOR_MAX_AGE_S + 60)
+        resp = _make_response(json.dumps(self.DEV4).encode())
+        with patch("urllib.request.urlopen", return_value=resp):
+            value, source = ic.read_inverter_soc_min()
+        self.assertEqual((value, source), (10.0, "inverter"))
+
+    def test_stale_cache_used_when_inverter_unreachable(self):
+        self._write_cache(12, age_s=ic.BMS_FLOOR_MAX_AGE_S + 60)
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            value, source = ic.read_inverter_soc_min()
+        self.assertEqual(value, 12.0)
+        self.assertIn("stale", source)
+
+    def test_no_cache_and_unreachable_returns_none(self):
+        with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            value, source = ic.read_inverter_soc_min()
+        self.assertIsNone(value)
+        self.assertIn("failed", source)
+
+    def test_missing_or_out_of_range_field_is_a_failed_read(self):
+        for body in ({"isn": "x"}, {"discharge_max": 0}, {"discharge_max": 100}):
+            with self.subTest(body=body), \
+                 patch("urllib.request.urlopen", return_value=_make_response(json.dumps(body).encode())):
+                value, _ = ic.read_inverter_soc_min()
+            self.assertIsNone(value)
+        self.assertFalse(os.path.exists(self.cache))
+
+    def test_apply_raises_soc_min_to_inverter_value(self):
+        with patch.object(ic, "read_inverter_soc_min", return_value=(10.0, "inverter")):
+            desc = ic.apply_inverter_soc_min()
+        self.assertEqual(ic.SOC_MIN, 10.0)
+        self.assertIn("10", desc)
+
+    def test_apply_never_goes_below_env(self):
+        with patch.object(ic, "SOC_MIN_ENV", 15.0), \
+             patch.object(ic, "read_inverter_soc_min", return_value=(10.0, "inverter")):
+            ic.apply_inverter_soc_min()
+        self.assertEqual(ic.SOC_MIN, 15.0)
+
+    def test_apply_falls_back_to_env_when_unknown(self):
+        with patch.object(ic, "SOC_MIN", 20.0), \
+             patch.object(ic, "read_inverter_soc_min", return_value=(None, "inverter read failed: x")):
+            desc = ic.apply_inverter_soc_min()
+            self.assertEqual(ic.SOC_MIN, 5.0)
+        self.assertIn("failed", desc)
+
+
 # ─── get_battery_config ───────────────────────────────────────────────────────
 
 class TestGetBatteryConfig(unittest.TestCase):
@@ -975,6 +1069,16 @@ class TestSaveState(unittest.TestCase):
 # ─── run() ────────────────────────────────────────────────────────────────────
 
 class TestRun(unittest.TestCase):
+
+    def setUp(self):
+        # run() reads the inverter's min SoC over HTTP; INVERTER_URL comes from the
+        # live .env, so stub it rather than let the suite talk to the real inverter.
+        p = patch.object(ic, "read_inverter_soc_min", return_value=(None, "stubbed in tests"))
+        p.start()
+        self.addCleanup(p.stop)
+        q = patch.object(ic, "SOC_MIN", ic.SOC_MIN)  # restore whatever run() sets
+        q.start()
+        self.addCleanup(q.stop)
 
     def _args(self, mode="auto", dry_run=False):
         a = argparse.Namespace()
