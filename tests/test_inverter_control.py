@@ -1627,6 +1627,26 @@ class TestGetWindowFloor(unittest.TestCase):
             ic.get_window_floor(self.now)
         self.assertEqual(fr.call_count, 1)
 
+    HOT = {_dt(2026, 11, 23, 21, 0): 29.8, _dt(2026, 11, 23, 22, 0): 28.5}
+
+    def test_hot_evening_raises_floor_with_reason(self):
+        # 2 h x 5.3 kW = 10.6 kWh = +23 % on top of the 40 % base (no margin on AC)
+        base, ac = self._floor(self.now), self._floor(self.now, temp=self.HOT)
+        self.assertAlmostEqual(ac["floor_soc"] - base["floor_soc"], 23.0, delta=0.3)
+        self.assertIn("AC +5.3 kW", ac["reason"])
+
+    def test_preview_uses_next_windows_evening(self):
+        # at 10:00 the preview for the 17:00 window uses that evening's 21h/22h
+        preview = self._floor(_dt(2026, 11, 23, 10, 0), temp=self.HOT)
+        self.assertEqual(preview["floor_soc"],
+                         self._floor(_dt(2026, 11, 23, 17, 0), temp=self.HOT)["floor_soc"])
+        self.assertIn("AC +5.3 kW", preview["reason"])
+
+    def test_ac_kw_env_zero_disables(self):
+        with patch.object(ic, "WINDOW_AC_KW", 0.0):
+            off = self._floor(self.now, temp=self.HOT)
+        self.assertEqual(off["floor_soc"], self._floor(self.now)["floor_soc"])
+
 
 class TestDecideActionDynamicFloor(unittest.TestCase):
     """Inside the export window, decide_action honours the dynamic floor."""

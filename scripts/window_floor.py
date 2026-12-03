@@ -86,6 +86,9 @@ class FloorConfig:
     pv_derate: float = 0.5         # forecast pessimism
     load_margin: float = 1.15
     horizon_h: int = 72
+    ac_temp_c: float = 25.0        # hour after the window forecast above this -> AC runs then
+    ac_kw: float = 5.3             # AC draw on top of the profile (measured 2026-12-03); 0 = off
+    ac_hours: int = 2              # hours from the window end the AC may run
 
 
 @dataclass
@@ -97,13 +100,18 @@ class FloorResult:
 
 def compute_window_floor(now: datetime, radiation: dict[datetime, float],
                          load_profile_kw: dict[int, float], cfg: FloorConfig,
-                         pv_from: datetime | None = None) -> FloorResult:
+                         pv_from: datetime | None = None,
+                         temperature: dict[datetime, float] | None = None) -> FloorResult:
     """Floor SoC % for the export window.
 
     radiation maps naive local hour-start -> forecast kWh/m2 for that hour.
     load_profile_kw maps hour-of-day (0-23) -> average house load in kW.
-    pv_from: hours starting before this get no PV credit (the battery is being
-    force-exported until the window ends, so solar can't refill it then).
+    pv_from: the window end. Hours starting before it get no PV credit (the
+    battery is being force-exported until then, so solar can't refill it).
+    temperature maps naive local hour-start -> forecast deg C. Each of the
+    cfg.ac_hours hours from pv_from forecast above cfg.ac_temp_c gets
+    cfg.ac_kw of AC load on top of the profile (no load margin); hours with
+    no forecast get none.
     If the need reaches cfg.floor_max (or can't be met at all) the floor is
     HOLD_SOC: no export.
     Raises ValueError if the forecast covers fewer than MIN_FORECAST_HOURS.
@@ -119,6 +127,22 @@ def compute_window_floor(now: datetime, radiation: dict[datetime, float],
         raise ValueError(f"forecast covers only {len(hours)} h")
 
     load = [load_profile_kw[t.hour] * cfg.load_margin for t in hours]
+    load_desc = f"load {sum(load) / len(load):.2f} kW incl x{cfg.load_margin} margin"
+
+    ac_hours = []
+    if cfg.ac_kw > 0 and pv_from is not None and temperature:
+        ac_end = pv_from + timedelta(hours=cfg.ac_hours)
+        ac_hours = [(i, t) for i, t in enumerate(hours)
+                    if pv_from <= t < ac_end and temperature.get(t) is not None
+                    and temperature[t] > cfg.ac_temp_c]
+    for i, _ in ac_hours:
+        load[i] += cfg.ac_kw
+    ac_desc = ""
+    if ac_hours:
+        hours_txt = ", ".join(f"{t:%H}h" for _, t in ac_hours)
+        temps_txt = "/".join(f"{temperature[t]:.1f}" for _, t in ac_hours)
+        ac_desc = f"; AC +{cfg.ac_kw:g} kW at {hours_txt} ({temps_txt}°C)"
+
     pv = [0.0 if pv_from is not None and t < pv_from
           else radiation[t] * cfg.pv_kwh_per_rad * cfg.pv_derate for t in hours]
     raw = required_floor(load, pv, cfg.capacity_kwh, cfg.inverter_min_soc)
@@ -128,16 +152,15 @@ def compute_window_floor(now: datetime, radiation: dict[datetime, float],
         if t.date() > start.date():
             daily[t.date()] = daily.get(t.date(), 0.0) + p
     pv_desc = " / ".join(f"{d:%a} {v:.0f}" for d, v in sorted(daily.items())) + " kWh"
-    load_desc = f"load {sum(load) / len(load):.2f} kW incl x{cfg.load_margin} margin"
 
     if raw is None or raw >= cfg.floor_max:
         floor = HOLD_SOC
         need = "more than the battery holds" if raw is None else f"{raw:.1f}%"
         reason = (f"hold, no export: needs {need} (>= {cfg.floor_max:.0f}% cap) to reach solar refill "
-                  f"within {len(hours)}h; derated PV {pv_desc}; {load_desc}")
+                  f"within {len(hours)}h; derated PV {pv_desc}; {load_desc}{ac_desc}")
     else:
         floor = max(raw, cfg.floor_min)
-        reason = f"needs {raw:.1f}% to reach solar refill; derated PV {pv_desc}; {load_desc}"
+        reason = f"needs {raw:.1f}% to reach solar refill; derated PV {pv_desc}; {load_desc}{ac_desc}"
     return FloorResult(round(floor, 1), "forecast", reason)
 
 

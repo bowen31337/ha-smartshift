@@ -154,6 +154,54 @@ class TestComputeWindowFloor(unittest.TestCase):
                                     {h: 0.9 for h in range(24)}, wf.FloorConfig())
         self.assertIn("Tue", r.reason)  # 2026-11-24 is a Tuesday
 
+    # ── hot-evening AC reserve ──
+    AC_NOW = dt.datetime(2026, 11, 23, 19, 0)
+    AC_END = dt.datetime(2026, 11, 23, 21, 0)  # window end (pv_from); AC hours start here
+    HOT = {AC_END: 29.8, AC_END + dt.timedelta(hours=1): 28.5}
+
+    def _ac(self, temperature=None, pv_from=AC_END, **cfg):
+        """Flat 1 kW, no margin, sunny next day; only the AC inputs vary."""
+        config = wf.FloorConfig(**{"load_margin": 1.0, "floor_min": 10.0, **cfg})
+        return wf.compute_window_floor(self.AC_NOW, self._rad(self.AC_NOW, 96, 5.0),
+                                       {h: 1.0 for h in range(24)}, config,
+                                       pv_from=pv_from, temperature=temperature)
+
+    def test_hot_evening_adds_two_hours_of_ac(self):
+        # 2 h x 5.3 kW = 10.6 kWh = 23.04 % of 46 kWh; no load margin on the AC
+        base, ac = self._ac(), self._ac(self.HOT)
+        self.assertAlmostEqual(ac.floor_soc - base.floor_soc, 23.0, delta=0.2)
+        self.assertIn("AC +5.3 kW at 21h, 22h (29.8/28.5°C)", ac.reason)
+        self.assertIn("load 1.00 kW", ac.reason)  # load_desc excludes the AC
+
+    def test_ac_only_counts_hot_hours_in_span(self):
+        # 22h cool; 23h hot but outside the 2-hour span -> only 21h counts: 5.3/46 = +11.5 %
+        temps = {self.AC_END: 26.0, self.AC_END + dt.timedelta(hours=1): 24.0,
+                 self.AC_END + dt.timedelta(hours=2): 30.0}
+        base, ac = self._ac(), self._ac(temps)
+        self.assertAlmostEqual(ac.floor_soc - base.floor_soc, 11.5, delta=0.2)
+        self.assertIn("AC +5.3 kW at 21h (26.0°C)", ac.reason)
+
+    def test_exactly_threshold_is_not_hot(self):
+        # "over 25" -> exactly 25.0 does not trigger
+        r = self._ac({self.AC_END: 25.0, self.AC_END + dt.timedelta(hours=1): 25.0})
+        self.assertEqual(r.floor_soc, self._ac().floor_soc)
+        self.assertNotIn("AC", r.reason)
+
+    def test_no_window_no_ac(self):
+        self.assertEqual(self._ac(self.HOT, pv_from=None).floor_soc, self._ac(pv_from=None).floor_soc)
+
+    def test_ac_kw_zero_disables(self):
+        r = self._ac(self.HOT, ac_kw=0)
+        self.assertEqual(r.floor_soc, self._ac().floor_soc)
+        self.assertNotIn("AC", r.reason)
+
+    def test_missing_temperature_no_ac(self):
+        # no temperature at all (None) or none for these hours ({}) -> plain floor, no error
+        plain, empty = self._ac(None), self._ac({})
+        self.assertEqual(plain.floor_soc, empty.floor_soc)
+        self.assertNotIn("AC", plain.reason)
+        self.assertNotIn("AC", empty.reason)
+
 
 AEDT = dt.timezone(dt.timedelta(hours=11))
 

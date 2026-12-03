@@ -117,6 +117,11 @@ PV_KWH_PER_RAD = float(os.environ.get("PV_KWH_PER_RAD", "17.5"))
 WINDOW_PV_DERATE = float(os.environ.get("WINDOW_PV_DERATE", "0.5"))
 WINDOW_LOAD_MARGIN = float(os.environ.get("WINDOW_LOAD_MARGIN", "1.15"))
 WINDOW_FALLBACK_LOAD_KW = float(os.environ.get("WINDOW_FALLBACK_LOAD_KW", "0.9"))
+# Hot-evening AC reserve: each of the WINDOW_AC_HOURS hours after the window
+# forecast above WINDOW_AC_TEMP_C adds WINDOW_AC_KW to the overnight need.
+WINDOW_AC_TEMP_C = float(os.environ.get("WINDOW_AC_TEMP_C", "25"))
+WINDOW_AC_KW = float(os.environ.get("WINDOW_AC_KW", "5.3"))     # measured 2026-12-03; 0 = off
+WINDOW_AC_HOURS = int(os.environ.get("WINDOW_AC_HOURS", "2"))
 INVERTER_MIN_SOC = float(os.environ.get("INVERTER_MIN_SOC", "10"))
 LOAD_PROFILE_FILE = os.environ.get("LOAD_PROFILE_FILE", "/ha-smartshift/.load_profile.json")
 LOAD_PROFILE_MAX_AGE_S = 86400
@@ -1005,8 +1010,10 @@ def get_window_floor(now: datetime = None) -> dict:
                 capacity_kwh=BATTERY_CAPACITY_KWH, inverter_min_soc=INVERTER_MIN_SOC,
                 floor_min=WINDOW_FLOOR_SOC, floor_max=WINDOW_FLOOR_MAX,
                 pv_kwh_per_rad=PV_KWH_PER_RAD, pv_derate=WINDOW_PV_DERATE,
-                load_margin=WINDOW_LOAD_MARGIN)
-            fr = wfl.compute_window_floor(sim_start, forecast.radiation, profile, cfg, pv_from=pv_from)
+                load_margin=WINDOW_LOAD_MARGIN, ac_temp_c=WINDOW_AC_TEMP_C,
+                ac_kw=WINDOW_AC_KW, ac_hours=WINDOW_AC_HOURS)
+            fr = wfl.compute_window_floor(sim_start, forecast.radiation, profile, cfg,
+                                          pv_from=pv_from, temperature=forecast.temperature)
             result = {"floor_soc": fr.floor_soc,
                       "source": fr.source + ("-cached" if from_cache else ""),
                       "reason": fr.reason + note}
